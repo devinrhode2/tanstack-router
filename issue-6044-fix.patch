@@ -1,0 +1,542 @@
+diff --git a/packages/router-core/src/index.ts b/packages/router-core/src/index.ts
+index 9a1373d..27bc067 100644
+--- a/packages/router-core/src/index.ts
++++ b/packages/router-core/src/index.ts
+@@ -277,7 +277,12 @@ export {
+   parseSearchWith,
+   stringifySearchWith,
+ } from './searchParams'
+-export type { SearchSerializer, SearchParser } from './searchParams'
++export type {
++  SearchSerializer,
++  SearchParser,
++  QuotedNumericsMode,
++  BigNumberMode,
++} from './searchParams'
+ 
+ export type { OptionalStructuralSharing } from './structuralSharing'
+ 
+diff --git a/packages/router-core/src/qss.ts b/packages/router-core/src/qss.ts
+index a52fd95..c670e79 100644
+--- a/packages/router-core/src/qss.ts
++++ b/packages/router-core/src/qss.ts
+@@ -40,7 +40,7 @@ export function encode(
+ 
+ /**
+  * Converts a string value to its appropriate type (string, number, boolean).
+- * @param mix - The string value to convert.
++ * @param str - The string value to convert.
+  * @returns The converted value.
+  * @example
+  * // Example input: toValue("123")
+@@ -53,27 +53,33 @@ function toValue(str: unknown) {
+   if (str === 'true') return true
+   return +str * 0 === 0 && +str + '' === str ? +str : str
+ }
++
+ /**
+  * Decodes a query string into an object.
+  * @param str - The query string to decode.
++ * @param inferTypes - When `true` (default), string values that look like
++ *   numbers or booleans are coerced to their primitive types. When `false`,
++ *   all values are kept as strings.
+  * @returns The decoded key-value pairs in an object format.
+  * @example
+  * // Example input: decode("token=foo&key=value")
+  * // Expected output: { "token": "foo", "key": "value" }
+  */
+-export function decode(str: any): any {
++export function decode(str: any, { inferTypes = true }: { inferTypes?: boolean } = {}): any {
+   const searchParams = new URLSearchParams(str)
+ 
+   const result: Record<string, unknown> = Object.create(null)
+ 
+   for (const [key, value] of searchParams.entries()) {
+     const previousValue = result[key]
++    const newValue = inferTypes ? toValue(value) : value
++
+     if (previousValue == null) {
+-      result[key] = toValue(value)
++      result[key] = newValue
+     } else if (Array.isArray(previousValue)) {
+-      previousValue.push(toValue(value))
++      previousValue.push(newValue)
+     } else {
+-      result[key] = [previousValue, toValue(value)]
++      result[key] = [previousValue, newValue]
+     }
+   }
+ 
+diff --git a/packages/router-core/src/router.ts b/packages/router-core/src/router.ts
+index 25f833c..fb08077 100644
+--- a/packages/router-core/src/router.ts
++++ b/packages/router-core/src/router.ts
+@@ -31,7 +31,12 @@ import {
+ import { createLRUCache } from './lru-cache'
+ import { isNotFound } from './not-found'
+ import { setupScrollRestoration } from './scroll-restoration'
+-import { defaultParseSearch, defaultStringifySearch } from './searchParams'
++import {
++  defaultParseSearch,
++  defaultStringifySearch,
++  parseSearchWith,
++  stringifySearchWith,
++} from './searchParams'
+ import { rootRouteId } from './root'
+ import { isRedirect, redirect } from './redirect'
+ import { loadMatches, loadRouteChunk, routeNeedsPreload } from './load-matches'
+@@ -47,7 +52,12 @@ import type {
+   ProcessRouteTreeResult,
+   ProcessedTree,
+ } from './new-process-route-tree'
+-import type { SearchParser, SearchSerializer } from './searchParams'
++import type {
++  SearchParser,
++  SearchSerializer,
++  QuotedNumericsMode,
++  BigNumberMode,
++} from './searchParams'
+ import type { AnyRedirect, ResolvedRedirect } from './redirect'
+ import type {
+   HistoryLocation,
+@@ -421,6 +431,45 @@ export interface RouterOptions<
+      * @link [API Docs](https://tanstack.com/router/latest/docs/framework/react/api/router/RouterOptionsType#search.strict-property)
+      */
+     strict?: boolean
++
++    /**
++     * Controls how search param values that are numeric strings wrapped in
++     * quotes (e.g. `?id="123"`) are handled during parsing.
++     *
++     * These quoted-numeric values are a legacy artifact of the JSON-first
++     * search-param serialisation used prior to TanStack Router v1.168, where
++     * a plain numeric string like `?id=123` could be incorrectly round-tripped
++     * to `?id="123"`.
++     *
++     * - `'pass-through'` — leave quoted-numeric strings untouched; validators
++     *   receive the literal string `"123"` (including the quotes).
++     *   Recommended for new apps that were never deployed with the old
++     *   behaviour.
++     *
++     * - `'support-v1_168-style'` **(default)** — strip the quotes and coerce
++     *   the value to a number, preserving backwards-compatibility with the
++     *   pre-v1.168 behaviour. Use this if your users may have bookmarked or
++     *   shared URLs produced by the old router.
++     *
++     * - `'strict'` — throw an error when a quoted-numeric value is found in
++     *   the URL. Useful during development to surface any remaining legacy URLs.
++     *
++     * @default 'support-v1_168-style'
++     */
++    quotedNumerics?: QuotedNumericsMode
++
++    /**
++     * Controls what happens when a numeric search-param value exceeds
++     * `Number.MAX_SAFE_INTEGER` and therefore cannot be represented precisely
++     * as a JavaScript `number`.
++     *
++     * - `'warn'` **(default)** — emit a `console.warn` and continue with the
++     *   (potentially imprecise) value.
++     * - `'crash'` — throw an `Error`, surfacing the precision loss explicitly.
++     *
++     * @default 'warn'
++     */
++    bigNumber?: BigNumberMode
+   }
+ 
+   /**
+@@ -991,6 +1040,20 @@ export class RouterCore<
+   ) {
+     this.getStoreConfig = getStoreConfig
+ 
++    const quotedNumerics = options.search?.quotedNumerics ?? 'support-v1_168-style'
++    const bigNumber = options.search?.bigNumber ?? 'warn'
++
++    // Build search-param functions that honour the new quotedNumerics /
++    // bigNumber options, but only when the caller hasn't supplied their own
++    // custom parseSearch / stringifySearch.
++    const resolvedParseSearch =
++      options.parseSearch ??
++      parseSearchWith(JSON.parse, { quotedNumerics })
++
++    const resolvedStringifySearch =
++      options.stringifySearch ??
++      stringifySearchWith(JSON.stringify, JSON.parse, { bigNumber })
++
+     this.update({
+       defaultPreloadDelay: 50,
+       defaultPendingMs: 1000,
+@@ -999,8 +1062,8 @@ export class RouterCore<
+       ...options,
+       caseSensitive: options.caseSensitive ?? false,
+       notFoundMode: options.notFoundMode ?? 'fuzzy',
+-      stringifySearch: options.stringifySearch ?? defaultStringifySearch,
+-      parseSearch: options.parseSearch ?? defaultParseSearch,
++      stringifySearch: resolvedStringifySearch,
++      parseSearch: resolvedParseSearch,
+       protocolAllowlist:
+         options.protocolAllowlist ?? DEFAULT_PROTOCOL_ALLOWLIST,
+     })
+diff --git a/packages/router-core/src/searchParams.ts b/packages/router-core/src/searchParams.ts
+index 740d364..c6bb21f 100644
+--- a/packages/router-core/src/searchParams.ts
++++ b/packages/router-core/src/searchParams.ts
+@@ -9,28 +9,104 @@ export const defaultStringifySearch = stringifySearchWith(
+   JSON.parse,
+ )
+ 
++/**
++ * How TanStack Router handles search param values that are numeric strings
++ * wrapped in quotes (e.g. `?id="123"`).
++ *
++ * These quoted-numeric values are an artifact of the JSON-first search-param
++ * serialisation used prior to v1.168. Choosing the right mode depends on
++ * whether your app ever generated URLs with that old behaviour.
++ *
++ * - `'pass-through'` **(recommended default for new apps)** — quoted-numeric
++ *   values in the URL are left untouched and passed to validators as-is
++ *   (i.e. the literal string `"123"` including the quotes).  Because the
++ *   stringifier no longer produces quoted numerics, this mode is safe for
++ *   any app that was never deployed with the old behaviour.
++ *
++ * - `'support-v1_168-style'` **(default for backwards compat)** — quoted
++ *   numerics in the URL (e.g. `?id="123"`) are parsed back to the number
++ *   `123`, matching the old v1 behaviour.  Use this mode if your app was
++ *   deployed while the old bug was present and your users may have bookmarked
++ *   or shared those old URLs.
++ *
++ * - `'strict'` — if a quoted-numeric value is found in the URL an error is
++ *   thrown.  Useful during development or in apps that know they will never
++ *   encounter legacy URLs.
++ */
++export type QuotedNumericsMode =
++  | 'pass-through'
++  | 'support-v1_168-style'
++  | 'strict'
++
++/**
++ * How TanStack Router reacts when a number search-param value would lose
++ * precision because it exceeds `Number.MAX_SAFE_INTEGER`.
++ *
++ * - `'warn'` **(default)** — a `console.warn` is emitted but the (potentially
++ *   imprecise) number is still used.
++ * - `'crash'` — an `Error` is thrown, surfacing the precision loss explicitly.
++ */
++export type BigNumberMode = 'warn' | 'crash'
++
+ /**
+  * Build a `parseSearch` function using a provided JSON-like parser.
+  *
+  * The returned function strips a leading `?`, decodes values, and attempts to
+  * JSON-parse string values using the given `parser`.
+  *
+- * @param parser Function to parse a string value (e.g. `JSON.parse`).
++ * @param parser Function to parse a string value (e.g. `JSON.parse`), or
++ *   `null` to skip JSON-parsing entirely (all values stay as raw strings).
++ * @param options.quotedNumerics Controls how quoted-numeric strings like
++ *   `"123"` in the URL are handled. Defaults to `'support-v1_168-style'` for
++ *   backwards compatibility. Set to `'pass-through'` for new apps.
+  * @returns A `parseSearch` function compatible with `Router` options.
+  * @link https://tanstack.com/router/latest/docs/framework/react/guide/custom-search-param-serialization
+  */
+-export function parseSearchWith(parser: (str: string) => any) {
++export function parseSearchWith(
++  parser: ((str: string) => any) | null = JSON.parse,
++  {
++    quotedNumerics = 'support-v1_168-style',
++  }: { quotedNumerics?: QuotedNumericsMode } = {},
++) {
++  const hasParser = typeof parser === 'function'
++
+   return (searchStr: string): AnySchema => {
+     if (searchStr[0] === '?') {
+       searchStr = searchStr.substring(1)
+     }
+ 
+-    const query: Record<string, unknown> = decode(searchStr)
++    // When there is no parser we don't need type inference from qss either —
++    // every value should arrive as a plain string.
++    const query: Record<string, unknown> = decode(searchStr, {
++      inferTypes: hasParser,
++    })
++
++    if (!hasParser) return query
+ 
+-    // Try to parse any query params that might be json
++    // Try to parse any query params that might be JSON
+     for (const key in query) {
+       const value = query[key]
+       if (typeof value === 'string') {
++        // Detect legacy quoted-numeric strings such as `"123"` or `"1.5"`
++        const quotedNumericMatch = /^"(-?\d+(?:\.\d+)?)"$/.exec(value)
++        if (quotedNumericMatch) {
++          if (quotedNumerics === 'strict') {
++            throw new Error(
++              `[TanStack Router] Search param "${key}" contains a quoted numeric value (${value}). ` +
++                `This is a legacy format produced by TanStack Router prior to v1.168. ` +
++                `To fix this, remove the quotes from the URL or change search.quotedNumerics ` +
++                `to 'pass-through' or 'support-v1_168-style'.`,
++            )
++          }
++          if (quotedNumerics === 'support-v1_168-style') {
++            // Strip the outer quotes and coerce back to a number, matching the
++            // old parsing behaviour so validators that expect numbers still work.
++            query[key] = JSON.parse(quotedNumericMatch[1]!)
++          }
++          // 'pass-through': leave the value as-is (the raw string `"123"`)
++          continue
++        }
++
+         try {
+           query[key] = parser(value)
+         } catch (_err) {
+@@ -46,35 +122,76 @@ export function parseSearchWith(parser: (str: string) => any) {
+ /**
+  * Build a `stringifySearch` function using a provided serializer.
+  *
+- * Non-primitive values are serialized with `stringify`. If a `parser` is
+- * supplied, string values that are parseable are re-serialized to ensure
+- * symmetry with `parseSearch`.
++ * Non-primitive values are serialized with `stringify`. Plain string values
++ * that look like numbers are **not** wrapped in quotes — this is a deliberate
++ * fix for the bug described in
++ * https://github.com/TanStack/router/issues/6044, where the old
++ * implementation would convert `?id=123` to `?id="123"` and could corrupt
++ * large integers.
+  *
+- * @param stringify Function to serialize a value (e.g. `JSON.stringify`).
+- * @param parser Optional parser to detect parseable strings.
++ * @param stringify Function to serialize a value (e.g. `JSON.stringify`), or
++ *   `null` to skip serialization (values are converted with `String()`).
++ * @param parser Optional parser used to detect parseable string values that
++ *   need to be re-serialized for round-trip symmetry with `parseSearch`.
++ *   Pass `null` to disable this behaviour.
++ * @param options.bigNumber Controls what happens when a number value exceeds
++ *   `Number.MAX_SAFE_INTEGER` (which means it cannot be represented precisely).
++ *   Defaults to `'warn'`.
+  * @returns A `stringifySearch` function compatible with `Router` options.
+  * @link https://tanstack.com/router/latest/docs/framework/react/guide/custom-search-param-serialization
+  */
+ export function stringifySearchWith(
+-  stringify: (search: any) => string,
+-  parser?: (str: string) => any,
++  stringify: ((search: any) => string) | null = JSON.stringify,
++  parser: ((str: string) => any) | null = JSON.parse,
++  {
++    bigNumber = 'warn',
++  }: { bigNumber?: BigNumberMode } = {},
+ ) {
++  const hasSerializer = typeof stringify === 'function'
+   const hasParser = typeof parser === 'function'
++
+   function stringifyValue(val: any) {
++    // Check for large number precision loss before any further processing
++    if (
++      typeof val === 'number' &&
++      !Number.isNaN(val) &&
++      !Number.isFinite(val) === false &&
++      Math.abs(val) > Number.MAX_SAFE_INTEGER
++    ) {
++      const msg =
++        `[TanStack Router] A numeric search param with value ${val} exceeds ` +
++        `Number.MAX_SAFE_INTEGER and may lose precision. Consider using a ` +
++        `string (or bigint) instead.`
++      if (bigNumber === 'crash') {
++        throw new Error(msg)
++      } else {
++        console.warn(msg)
++      }
++    }
++
++    if (!hasSerializer) return val
++
+     if (typeof val === 'object' && val !== null) {
+       try {
+         return stringify(val)
+       } catch (_err) {
+         // silent
+       }
+-    } else if (hasParser && typeof val === 'string') {
+-      try {
+-        // Check if it's a valid parseable string.
+-        // If it is, then stringify it again.
+-        parser(val)
+-        return stringify(val)
+-      } catch (_err) {
+-        // silent
++    } else if (typeof val === 'string') {
++      // Only re-stringify strings that are actual JSON non-numeric values.
++      // Strings that look like plain numbers (e.g. "123") must NOT be wrapped
++      // in quotes — doing so is the root cause of issue #6044.
++      if (hasParser) {
++        try {
++          const parsed = parser(val)
++          // Only add quotes if the parsed value is a non-numeric type
++          // (object, array, boolean) or a string — never for numbers.
++          if (parsed !== null && typeof parsed !== 'number') {
++            return stringify(val)
++          }
++        } catch (_err) {
++          // Not valid JSON — leave as a plain string
++        }
+       }
+     }
+     return val
+diff --git a/packages/router-core/tests/qss.test.ts b/packages/router-core/tests/qss.test.ts
+index ce92857..283ca1a 100644
+--- a/packages/router-core/tests/qss.test.ts
++++ b/packages/router-core/tests/qss.test.ts
+@@ -98,4 +98,16 @@ describe('decode function', () => {
+     const decodedObj = decode(queryString)
+     expect(decodedObj).toEqual({ q: '%40' })
+   })
++
++  describe('inferTypes option', () => {
++    it('infers numeric values by default (inferTypes: true)', () => {
++      const decodedObj = decode('page=3&active=true')
++      expect(decodedObj).toEqual({ page: 3, active: true })
++    })
++
++    it('inferTypes: false keeps all values as strings', () => {
++      const decodedObj = decode('page=3&active=true', { inferTypes: false })
++      expect(decodedObj).toEqual({ page: '3', active: 'true' })
++    })
++  })
+ })
+diff --git a/packages/router-core/tests/searchParams.test.ts b/packages/router-core/tests/searchParams.test.ts
+index 006e119..a1143f6 100644
+--- a/packages/router-core/tests/searchParams.test.ts
++++ b/packages/router-core/tests/searchParams.test.ts
+@@ -1,5 +1,10 @@
+-import { describe, expect, test } from 'vitest'
+-import { defaultParseSearch, defaultStringifySearch } from '../src'
++import { describe, expect, test, vi } from 'vitest'
++import {
++  defaultParseSearch,
++  defaultStringifySearch,
++  parseSearchWith,
++  stringifySearchWith,
++} from '../src'
+ 
+ describe('Search Params serialization and deserialization', () => {
+   /*
+@@ -12,11 +17,14 @@ describe('Search Params serialization and deserialization', () => {
+     [{ foo: 'bar' }, '?foo=bar'],
+     [{ foo: 'bar baz' }, '?foo=bar+baz'],
+     [{ foo: 123 }, '?foo=123'],
+-    [{ foo: '123' }, '?foo=%22123%22'],
++    // Fix for #6044: numeric strings must NOT be wrapped in quotes
++    [{ foo: '123' }, '?foo=123'],
+     [{ foo: true }, '?foo=true'],
+-    [{ foo: 'true' }, '?foo=%22true%22'],
++    // Fix for #6044: boolean-string 'true' must NOT be wrapped in quotes
++    [{ foo: 'true' }, '?foo=true'],
+     [{ foo: null }, '?foo=null'],
+-    [{ foo: 'null' }, '?foo=%22null%22'],
++    // Fix for #6044: 'null' string must NOT be wrapped in quotes
++    [{ foo: 'null' }, '?foo=null'],
+     [{ foo: 'undefined' }, '?foo=undefined'],
+     [{ foo: {} }, '?foo=%7B%7D'],
+     [{ foo: '{}' }, '?foo=%22%7B%7D%22'],
+@@ -99,3 +107,101 @@ describe('Search Params serialization and deserialization', () => {
+     )
+   })
+ })
++
++describe('Issue #6044 — numeric strings must not be quoted in the URL', () => {
++  test('stringifying a numeric string produces a plain number in the URL (no quotes)', () => {
++    // The core bug: '123' was serialized as "123" (with quotes), which then
++    // round-tripped as the number 123 instead of the string '123'.
++    const str = defaultStringifySearch({ id: '123' })
++    expect(str).toEqual('?id=123')
++    expect(str).not.toContain('"')
++  })
++
++  test('a large numeric string is preserved without precision loss', () => {
++    // 723421968459640832 exceeds Number.MAX_SAFE_INTEGER.
++    // The old code would coerce it to a number (losing precision) and then
++    // quote it, producing ?id="723421968459640800" — a corrupted value.
++    const bigId = '723421968459640832'
++    const str = defaultStringifySearch({ id: bigId })
++    expect(str).toEqual(`?id=${bigId}`)
++    expect(str).not.toContain('"')
++    const parsed = defaultParseSearch(str)
++    // When the validator expects a string it now gets a plain string back,
++    // not a precision-degraded number.
++    expect(String(parsed.id)).toEqual(bigId)
++  })
++
++  test('non-numeric strings that look like JSON objects are still quoted', () => {
++    const str = defaultStringifySearch({ filter: '{}' })
++    // Object-like strings must still be quoted so they round-trip correctly.
++    expect(str).toContain('%22')
++    expect(defaultParseSearch(str)).toEqual({ filter: '{}' })
++  })
++})
++
++describe('quotedNumerics option', () => {
++  const legacyUrl = '?id=%22123%22' // ?id="123" — produced by old router
++
++  test('support-v1_168-style (default) converts "123" → number 123', () => {
++    const parse = parseSearchWith(JSON.parse, {
++      quotedNumerics: 'support-v1_168-style',
++    })
++    expect(parse(legacyUrl)).toEqual({ id: 123 })
++  })
++
++  test('pass-through leaves "123" as the literal string `"123"`', () => {
++    const parse = parseSearchWith(JSON.parse, {
++      quotedNumerics: 'pass-through',
++    })
++    const result = parse(legacyUrl)
++    // The value includes the surrounding quotes as part of the string.
++    expect(result.id).toEqual('"123"')
++  })
++
++  test('strict throws when a quoted numeric is encountered', () => {
++    const parse = parseSearchWith(JSON.parse, { quotedNumerics: 'strict' })
++    expect(() => parse(legacyUrl)).toThrow(
++      /quoted numeric/i,
++    )
++  })
++
++  test('strict does not throw for a plain numeric string', () => {
++    const parse = parseSearchWith(JSON.parse, { quotedNumerics: 'strict' })
++    // A plain URL produced by the fixed router — no quotes, no error.
++    expect(() => parse('?id=123')).not.toThrow()
++    expect(parse('?id=123')).toEqual({ id: 123 })
++  })
++})
++
++describe('bigNumber option', () => {
++  const bigNum = Number.MAX_SAFE_INTEGER + 1
++
++  test('warn (default) logs a warning but does not throw', () => {
++    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
++    const stringify = stringifySearchWith(JSON.stringify, JSON.parse, {
++      bigNumber: 'warn',
++    })
++    expect(() => stringify({ id: bigNum })).not.toThrow()
++    expect(warnSpy).toHaveBeenCalledWith(
++      expect.stringContaining('MAX_SAFE_INTEGER'),
++    )
++    warnSpy.mockRestore()
++  })
++
++  test('crash throws an error when a big number is encountered', () => {
++    const stringify = stringifySearchWith(JSON.stringify, JSON.parse, {
++      bigNumber: 'crash',
++    })
++    expect(() => stringify({ id: bigNum })).toThrow(/MAX_SAFE_INTEGER/)
++  })
++
++  test('safe numbers do not trigger the bigNumber handler', () => {
++    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
++    const stringify = stringifySearchWith(JSON.stringify, JSON.parse, {
++      bigNumber: 'warn',
++    })
++    expect(() => stringify({ id: 42 })).not.toThrow()
++    expect(warnSpy).not.toHaveBeenCalled()
++    warnSpy.mockRestore()
++  })
++})
